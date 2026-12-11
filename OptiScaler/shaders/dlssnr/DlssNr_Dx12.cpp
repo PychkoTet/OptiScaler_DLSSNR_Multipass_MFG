@@ -158,6 +158,13 @@ using PFN_NrEvaluate = int(__cdecl*) (ID3D12GraphicsCommandList*, void*, void*, 
                                       ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, unsigned int,
                                       unsigned int, unsigned int, unsigned int, int, int, float, int,
                                       float, float, float, int, float, float);
+// Evaluate of the newer forwarders and of the vendor-neutral port (dlssnr_call_evaluate_v2): the same call with
+// a separate size and offset for the motion vectors and an offset for the depth.
+using PFN_NrEvaluateV2 = int(__cdecl*) (ID3D12GraphicsCommandList*, void*, void*, ID3D12Resource*,
+                                      ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, unsigned int,
+                                      unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+                                      unsigned int, unsigned int, unsigned int, unsigned int, int, int, float,
+                                      int, float, float, float, int, float, float);
 using PFN_NrRelease = void(__cdecl*) (void*);
 using PFN_NrSetExtras = void(__cdecl*) (void*, float, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*,
                                         unsigned int, unsigned int, unsigned int, unsigned int);
@@ -171,6 +178,10 @@ struct NrState
     HMODULE forwarder = nullptr;
     PFN_NrCreate create = nullptr;
     PFN_NrEvaluate evaluate = nullptr;
+    PFN_NrEvaluateV2 evaluateV2 = nullptr;
+    // The loaded nvngx.dll_dlssnr.dll is the vendor-neutral port (it exports dlssnr_backend_id): it runs the
+    // model itself, so no NVIDIA NGX core and no capability block are needed.
+    bool isPort = false;
     PFN_NrRelease release = nullptr;
     PFN_NrSetExtras setExtras = nullptr;
     PFN_NrSetFloatSlot setFloatSlot = nullptr;
@@ -552,6 +563,9 @@ bool EnsureForwarder()
 
     g_nr.create = (PFN_NrCreate) GetProcAddress(g_nr.forwarder, "dlssnr_call_create");
     g_nr.evaluate = (PFN_NrEvaluate) GetProcAddress(g_nr.forwarder, "dlssnr_call_evaluate");
+    g_nr.evaluateV2 = (PFN_NrEvaluateV2) GetProcAddress(g_nr.forwarder, "dlssnr_call_evaluate_v2");
+    // Only the vendor-neutral port exports this; the NGX forwarder does not.
+    g_nr.isPort = GetProcAddress(g_nr.forwarder, "dlssnr_backend_id") != nullptr;
     g_nr.release = (PFN_NrRelease) GetProcAddress(g_nr.forwarder, "dlssnr_call_release");
     // Optional: an older forwarder simply lacks it, and the model runs as before.
     g_nr.setExtras = (PFN_NrSetExtras) GetProcAddress(g_nr.forwarder, "dlssnr_call_set_extras");
@@ -560,13 +574,14 @@ bool EnsureForwarder()
     g_nr.lastInit = (int*) GetProcAddress(g_nr.forwarder, "dlssnr_call_last_init");
     g_nr.lastCreate = (int*) GetProcAddress(g_nr.forwarder, "dlssnr_call_last_create");
 
-    if (g_nr.create == nullptr || g_nr.evaluate == nullptr)
+    if (g_nr.create == nullptr || (g_nr.evaluate == nullptr && g_nr.evaluateV2 == nullptr))
     {
         g_nr.reason = "the forwarder is missing its exports";
         return false;
     }
 
-    LOG_INFO("DLSS-NR forwarder loaded from {}", path.string());
+    LOG_INFO("DLSS-NR forwarder loaded from {} ({})", path.string(),
+             g_nr.isPort ? "vendor-neutral port, no NGX core needed" : "NVIDIA NGX");
     return true;
 }
 
@@ -1959,7 +1974,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     if (cfg.DlssNrProxyProbe.value_or_default())
         ProbeProxyDispatch(cmdList);
 
-    if (!EnsureForwarder() || !EnsureCapabilityParams(device))
+    if (!EnsureForwarder() || (!g_nr.isPort && !EnsureCapabilityParams(device)))
     {
         g_nr.failed = true;
         LOG_ERROR("DLSS-NR unavailable: {}", g_nr.reason);
@@ -2673,13 +2688,27 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // Every feature in the chain sees one frame per frame, so each is handed the frame's own
         // guides and the frame's own motion scale. Telling a later pass nothing moved would be a lie
         // about a full frame of camera travel.
-        result = g_nr.evaluate(
-            cmdList, pass == 0 ? g_nr.feature : g_nr.passFeature[pass], g_nr.capabilityParams,
-            pass == 0 ? modelInput : work[(pass - 1) & 1u], depthIn, motionIn, work[slot], workWidth,
-            workHeight, guideWidth, guideHeight, g_nr.guideDepthInverted ? 1 : 0, wantReset ? 1 : 0,
-            tuning.Intensity, (int) tuning.Style, tuning.LocalStructure, tuning.LocalTone,
-            tuning.SkinStructure, tuning.AutoMask ? 1 : 0,
-            g_nr.guideMvScaleX * mvToWork, g_nr.guideMvScaleY * mvToWork);
+        if (g_nr.evaluateV2 != nullptr)
+        {
+            // Motion vectors share the depth's size and neither is offset in this build's guides.
+            result = g_nr.evaluateV2(
+                cmdList, pass == 0 ? g_nr.feature : g_nr.passFeature[pass], g_nr.capabilityParams,
+                pass == 0 ? modelInput : work[(pass - 1) & 1u], depthIn, motionIn, work[slot], workWidth,
+                workHeight, guideWidth, guideHeight, guideWidth, guideHeight, 0u, 0u, 0u, 0u,
+                g_nr.guideDepthInverted ? 1 : 0, wantReset ? 1 : 0, tuning.Intensity, (int) tuning.Style,
+                tuning.LocalStructure, tuning.LocalTone, tuning.SkinStructure, tuning.AutoMask ? 1 : 0,
+                g_nr.guideMvScaleX * mvToWork, g_nr.guideMvScaleY * mvToWork);
+        }
+        else
+        {
+            result = g_nr.evaluate(
+                cmdList, pass == 0 ? g_nr.feature : g_nr.passFeature[pass], g_nr.capabilityParams,
+                pass == 0 ? modelInput : work[(pass - 1) & 1u], depthIn, motionIn, work[slot], workWidth,
+                workHeight, guideWidth, guideHeight, g_nr.guideDepthInverted ? 1 : 0, wantReset ? 1 : 0,
+                tuning.Intensity, (int) tuning.Style, tuning.LocalStructure, tuning.LocalTone,
+                tuning.SkinStructure, tuning.AutoMask ? 1 : 0,
+                g_nr.guideMvScaleX * mvToWork, g_nr.guideMvScaleY * mvToWork);
+        }
 
         if (pass > 0)
             g_nr.passReset[pass] = false;
@@ -2715,7 +2744,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     // Once, a few seconds in, so it lands after the values have been written at least once.
     static bool tuningReported = false;
 
-    if (!tuningReported && g_frames > 240)
+    if (!tuningReported && g_frames > 240 && g_nr.capabilityParams != nullptr)
     {
         tuningReported = true;
 
